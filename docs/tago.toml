@@ -1,0 +1,10 @@
+title       = "anilist"
+baseURL     = "https://anilist-cli.tamnd.com/"
+description = "A command line for anilist."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/anilist-cli"
