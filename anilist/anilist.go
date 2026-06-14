@@ -1,62 +1,243 @@
 // Package anilist is the library behind the anilist command line:
-// the HTTP client, request shaping, and the typed data models for anilist.
+// the HTTP client, request shaping, and the typed data models for the
+// AniList anime and manga database (graphql.anilist.co).
 //
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// The AniList API is a GraphQL endpoint that accepts POST requests with a
+// JSON body containing a "query" field and optional "variables". No API key
+// or authentication required.
 package anilist
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"regexp"
-	"strings"
+	"strconv"
+	"sync"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to anilist. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "anilist/dev (+https://github.com/tamnd/anilist-cli)"
+// Host is the AniList GraphQL API host.
+const Host = "graphql.anilist.co"
 
-// Host is the site this client talks to, and the host the URI driver in
-// domain.go claims. The scaffold points it at anilist.com; change it once you
-// know the real endpoints you want to read.
-const Host = "anilist.com"
-
-// BaseURL is the root every request is built from.
-const BaseURL = "https://" + Host
-
-// Client talks to anilist over HTTP.
-type Client struct {
-	HTTP      *http.Client
+// Config holds all tunable parameters for the Client.
+type Config struct {
+	BaseURL   string
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
+	Rate      time.Duration
+	Timeout   time.Duration
+	Retries   int
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
-		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
+// DefaultConfig returns a Config with sensible defaults.
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   "https://graphql.anilist.co",
+		UserAgent: "Mozilla/5.0 (compatible; anilist-cli/dev; +https://github.com/tamnd/anilist-cli)",
+		Rate:      500 * time.Millisecond,
+		Timeout:   30 * time.Second,
+		Retries:   3,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+// Client talks to the AniList GraphQL API over HTTP.
+type Client struct {
+	cfg  Config
+	http *http.Client
+	mu   sync.Mutex
+	last time.Time
+}
+
+// NewClient returns a Client configured with cfg.
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+// gqlRequest is the JSON body sent to the GraphQL endpoint.
+type gqlRequest struct {
+	Query     string         `json:"query"`
+	Variables map[string]any `json:"variables"`
+}
+
+const searchQuery = `query ($search: String, $type: MediaType, $perPage: Int) {
+  Page(page: 1, perPage: $perPage) {
+    media(search: $search, type: $type, sort: POPULARITY_DESC) {
+      id
+      title { romaji english }
+      type
+      episodes
+      chapters
+      status
+      averageScore
+      genres
+      description(asHtml: false)
+      siteUrl
+    }
+  }
+}`
+
+const mediaQuery = `query ($id: Int) {
+  Media(id: $id) {
+    id
+    title { romaji english }
+    type
+    episodes
+    chapters
+    status
+    averageScore
+    genres
+    description(asHtml: false)
+    siteUrl
+  }
+}`
+
+const topQuery = `query ($type: MediaType, $perPage: Int) {
+  Page(page: 1, perPage: $perPage) {
+    media(type: $type, sort: POPULARITY_DESC) {
+      id
+      title { romaji english }
+      type
+      episodes
+      chapters
+      status
+      averageScore
+      genres
+      description(asHtml: false)
+      siteUrl
+    }
+  }
+}`
+
+const characterQuery = `query ($search: String) {
+  Character(search: $search) {
+    id
+    name { full }
+    description
+    gender
+    dateOfBirth { year month day }
+  }
+}`
+
+// Search queries media by keyword. mediaType may be "ANIME", "MANGA", or ""
+// for both. limit caps the number of results returned (0 uses the default of 20).
+func (c *Client) Search(ctx context.Context, query string, mediaType string, limit int) ([]Media, error) {
+	n := limit
+	if n <= 0 {
+		n = 20
+	}
+	if n > 50 {
+		n = 50
+	}
+
+	vars := map[string]any{
+		"search":  query,
+		"perPage": n,
+	}
+	if mediaType != "" {
+		vars["type"] = mediaType
+	}
+
+	body, err := c.post(ctx, gqlRequest{Query: searchQuery, Variables: vars})
+	if err != nil {
+		return nil, err
+	}
+
+	var resp pageResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode search response: %w", err)
+	}
+
+	raw := resp.Data.Page.Media
+	items := make([]Media, 0, len(raw))
+	for i, r := range raw {
+		items = append(items, toMedia(i+1, r))
+	}
+	if limit > 0 && limit < len(items) {
+		items = items[:limit]
+	}
+	return items, nil
+}
+
+// Top returns the most popular anime or manga. mediaType must be "ANIME" or "MANGA".
+// limit caps the number of results (0 uses 10).
+func (c *Client) Top(ctx context.Context, mediaType string, limit int) ([]Media, error) {
+	n := limit
+	if n <= 0 {
+		n = 10
+	}
+	if n > 50 {
+		n = 50
+	}
+	vars := map[string]any{
+		"perPage": n,
+	}
+	if mediaType != "" {
+		vars["type"] = mediaType
+	}
+	body, err := c.post(ctx, gqlRequest{Query: topQuery, Variables: vars})
+	if err != nil {
+		return nil, err
+	}
+	var resp pageResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("decode top response: %w", err)
+	}
+	raw := resp.Data.Page.Media
+	items := make([]Media, 0, len(raw))
+	for i, r := range raw {
+		items = append(items, toMedia(i+1, r))
+	}
+	if limit > 0 && limit < len(items) {
+		items = items[:limit]
+	}
+	return items, nil
+}
+
+// Character searches for a character by name.
+func (c *Client) Character(ctx context.Context, search string) (Character, error) {
+	vars := map[string]any{"search": search}
+	body, err := c.post(ctx, gqlRequest{Query: characterQuery, Variables: vars})
+	if err != nil {
+		return Character{}, err
+	}
+	var resp characterResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return Character{}, fmt.Errorf("decode character response: %w", err)
+	}
+	return toCharacter(resp.Data.Character), nil
+}
+
+// Media fetches a single media entry by its AniList integer ID.
+func (c *Client) Media(ctx context.Context, id int) (Media, error) {
+	vars := map[string]any{"id": id}
+	body, err := c.post(ctx, gqlRequest{Query: mediaQuery, Variables: vars})
+	if err != nil {
+		return Media{}, err
+	}
+
+	var resp mediaResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return Media{}, fmt.Errorf("decode media response: %w", err)
+	}
+	return toMedia(0, resp.Data.Media), nil
+}
+
+// post marshals req to JSON, POSTs it to the GraphQL endpoint, retries on
+// transient errors, and returns the raw response body.
+func (c *Client) post(ctx context.Context, req gqlRequest) ([]byte, error) {
+	b, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("marshal request: %w", err)
+	}
+
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -64,7 +245,7 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			case <-time.After(backoff(attempt)):
 			}
 		}
-		body, retry, err := c.do(ctx, url)
+		body, retry, err := c.do(ctx, b)
 		if err == nil {
 			return body, nil
 		}
@@ -73,18 +254,19 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return nil, fmt.Errorf("get %s: %w", url, lastErr)
+	return nil, fmt.Errorf("post %s: %w", c.cfg.BaseURL, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, reqBody []byte) ([]byte, bool, error) {
 	c.pace()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.BaseURL, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
@@ -98,103 +280,68 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	}
 
 	b, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, true, err
-	}
-	return b, false, nil
+	return b, err != nil, err
 }
 
-// pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
 }
 
 func backoff(attempt int) time.Duration {
-	d := time.Duration(attempt) * 500 * time.Millisecond
-	if d > 5*time.Second {
-		d = 5 * time.Second
-	}
-	return d
+	return min(time.Duration(attempt)*500*time.Millisecond, 5*time.Second)
 }
 
-// Page is the scaffold's one example record: a single page, addressed by the
-// path that names it on anilist.com. It is a stand-in for the typed records you
-// will model from the real anilist endpoints. The kit struct tags make it
-// addressable as a resource URI (see domain.go): ID is the URI id, and Body is
-// the long text `anilist cat` and the Markdown export print.
-type Page struct {
-	ID    string `json:"id" kit:"id"`
-	URL   string `json:"url"`
-	Title string `json:"title,omitempty"`
-	Body  string `json:"body,omitempty" kit:"body"`
-}
+var htmlTag = regexp.MustCompile(`<[^>]*>`)
 
-// GetPage fetches one page by its path (for example "wiki/Go") and returns it as
-// a record. The scaffold keeps a plain-text preview of the response as the body;
-// replace the parsing with the real fields once you know the endpoint's shape.
-func (c *Client) GetPage(ctx context.Context, path string) (*Page, error) {
-	path = strings.Trim(path, "/")
-	url := BaseURL + "/" + path
-	body, err := c.Get(ctx, url)
-	if err != nil {
-		return nil, err
-	}
-	return &Page{ID: path, URL: url, Title: path, Body: pageText(body)}, nil
-}
-
-// PageLinks fetches a page and returns the same-host pages it links to, as page
-// stubs. It shows the member-listing pattern the URI driver relies on: every
-// stub carries enough (an id and a URL) to be addressed and followed on its own.
-func (c *Client) PageLinks(ctx context.Context, path string, limit int) ([]*Page, error) {
-	path = strings.Trim(path, "/")
-	body, err := c.Get(ctx, BaseURL+"/"+path)
-	if err != nil {
-		return nil, err
-	}
-	var out []*Page
-	seen := map[string]bool{}
-	for _, p := range linkPaths(body) {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		out = append(out, &Page{ID: p, URL: BaseURL + "/" + p})
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out, nil
-}
-
-var (
-	hrefRE = regexp.MustCompile(`href="(/[^":#?]+)"`)
-	tagRE  = regexp.MustCompile(`<[^>]+>`)
-)
-
-// linkPaths pulls the relative link targets out of an HTML response, so a list
-// op can turn each into an addressable page stub.
-func linkPaths(body []byte) []string {
-	var out []string
-	for _, m := range hrefRE.FindAllSubmatch(body, -1) {
-		if p := strings.Trim(string(m[1]), "/"); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-// pageText reduces an HTML response to a short plain-text preview, a stand-in
-// for the typed extract a real endpoint would hand you.
-func pageText(body []byte) string {
-	s := strings.Join(strings.Fields(tagRE.ReplaceAllString(string(body), " ")), " ")
-	if len(s) > 500 {
-		s = s[:500]
+func stripHTML(s string) string {
+	s = htmlTag.ReplaceAllString(s, "")
+	if len(s) > 200 {
+		s = s[:200]
 	}
 	return s
+}
+
+func toMedia(rank int, r rawMedia) Media {
+	return Media{
+		Rank:         rank,
+		ID:           r.ID,
+		TitleRomaji:  r.Title.Romaji,
+		TitleEnglish: r.Title.English,
+		Type:         r.Type,
+		Episodes:     r.Episodes,
+		Chapters:     r.Chapters,
+		Status:       r.Status,
+		Score:        r.AverageScore,
+		Genres:       r.Genres,
+		Description:  stripHTML(r.Description),
+		SiteURL:      r.SiteURL,
+	}
+}
+
+func toCharacter(r rawCharacter) Character {
+	var birth string
+	d := r.DateOfBirth
+	if d.Year > 0 || d.Month > 0 || d.Day > 0 {
+		if d.Year > 0 {
+			birth = strconv.Itoa(d.Year) + "-" +
+				fmt.Sprintf("%02d", d.Month) + "-" +
+				fmt.Sprintf("%02d", d.Day)
+		} else {
+			birth = fmt.Sprintf("%02d-%02d", d.Month, d.Day)
+		}
+	}
+	return Character{
+		ID:     r.ID,
+		Name:   r.Name.Full,
+		Gender: r.Gender,
+		Birth:  birth,
+	}
 }

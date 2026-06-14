@@ -3,8 +3,8 @@
 package cli
 
 import (
-	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/anilist-cli/anilist"
+	"github.com/tamnd/any-cli/kit"
 )
 
 // Build metadata, set via -ldflags at release time.
